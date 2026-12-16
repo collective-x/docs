@@ -22,6 +22,26 @@ openapi: 3.1.0
 
 info:
   title: CollectiveX Health Partner API
+  # 1.12 -> 1.13: `system` is no longer an allowed message role (#1462).
+  # A `/v1/chat` request with a `system` message is `400 invalid_request`
+  # (an existing code). The server did not refuse it before: it passed the
+  # message to the model as a system instruction. `/v1/query` and
+  # `POST /v1/jobs` already accepted only `user`.
+  # 1.11 -> 1.12: input size limits (#1117). On /v1/chat the last message
+  # must have role "user" and at most 8,000 characters; older messages are
+  # shortened or dropped, oldest first, to 32,000 characters in total. On
+  # /v1/query and POST /v1/jobs `question`, or the single message, is at
+  # most 8,000 characters. Over the limit, or a /v1/chat conversation whose
+  # last message is not the user's, is `400 invalid_request` (an existing
+  # code). Characters are UTF-16 code units, so an emoji counts 2.
+  # 1.10 -> 1.11: additive minor bump for the OPTIONAL `X-CXH-End-User`
+  # request header — a partner-side salted hash of their own user id, used
+  # only to count distinct end users served per partner per month. No
+  # request or response body changes. A request that omits the header
+  # behaves exactly as before, which is every request today (nobody sends
+  # it), so this is additive for existing callers. A caller that opts in
+  # and sends a malformed value on POST /v1/query, /v1/chat or /v1/jobs
+  # gets `400 invalid_request` (an existing code).
   # 1.9 -> 1.10: additive minor bump for POST /v1/jobs (async jobs v1 — the
   # `query` job type: an asynchronous POST /v1/query for callers that can't
   # hold a 30s+ connection). Dark-launched behind PARTNER_JOBS_ENABLED (bare
@@ -48,7 +68,7 @@ info:
   # the branch shipped both without touching this file at all). 1.6 itself
   # covers everything underneath this layer in the restacked chain
   # (#816, #820, #819 structured responses, #817 per-key rate budgets).
-  version: '1.10'
+  version: '1.13'
   description: |
     The CollectiveX Health Partner API gives your product access to a grounded,
     peer-reviewed women's-health research corpus. Every answer includes inline
@@ -392,6 +412,75 @@ info:
 
     ---
 
+    ## Counting your end users: `X-CXH-End-User` (optional)
+
+    One API key covers your whole organisation, so on its own a request
+    tells us which partner called, not how many different people you served.
+    If you want that number reported (it is what impact and usage reporting
+    is built on), send one extra header on each question:
+
+    ```
+    X-CXH-End-User: <salted hash of your own user id>
+    ```
+
+    **Hash it on your side before sending.** Take your internal user id, add
+    a secret salt that only you hold, hash it (SHA-256 is fine), and send
+    the hex or base64url digest. Use the same salt every time so the same
+    person always produces the same value. For example:
+
+    ```bash
+    END_USER=$(printf '%s' "$YOUR_SALT:$YOUR_USER_ID" | shasum -a 256 | cut -d' ' -f1)
+    curl -sS -X POST https://api.collectivex.health/v1/query \
+      -H "Authorization: Bearer $CXH_API_KEY" \
+      -H "X-CXH-End-User: $END_USER" \
+      -H "content-type: application/json" \
+      -d '{"question": "..."}'
+    ```
+
+    **Rules.** 16 to 128 characters; letters, digits, `-` and `_` only;
+    sent once. Never send an email address, phone number, name or your raw
+    user id. We can only check the shape, not that you hashed it, so this is
+    your responsibility under the partner agreement. A value that is not the
+    documented shape is refused with `400 invalid_request` and the request
+    is not processed. A blank value is treated as not sent.
+
+    **Where it counts.** On `POST /v1/query`, `POST /v1/chat` and
+    `POST /v1/jobs`, sent from your backend with your long-lived key, and
+    only when we accept the request (`200`, or `202` for a job). It is
+    ignored, without being checked, on job polls, on any other endpoint,
+    and on any request made with a short-lived session key: a session key
+    lives on your end user's device, so a value sent with it could be
+    changed by that user. Mobile-direct traffic is therefore not included
+    in the count today.
+
+    **What we do with it.** We never store the value you send, and it is
+    removed from the request before the question is processed. We re-hash
+    it with a key only our servers hold, together with your organisation
+    and the calendar month, and keep that second hash as a usage counter in
+    our analytics system. The counter is recorded as its own entry: it does
+    not carry the request's id, the question, the answer, or anything
+    derived from them, and because the month is part of the hash the same
+    person produces an unrelated value the following month. It cannot be
+    matched against another partner's users.
+
+    **What we do not promise.** The counter is written at about the same
+    moment as the request's other operational telemetry (timing, status,
+    safety signals; never question text). Our analytics system records when
+    each entry arrived, so a person with access to it could, for a partner
+    with very little traffic, work out which counter entry belongs to which
+    request. Treat the value as pseudonymous, not anonymous. If your users'
+    privacy needs more than that, leave the header out.
+
+    **What the number means.** It is a count of the distinct values you
+    sent us in a month. It is as accurate as your hashing is consistent:
+    change your salt mid-month and the same person is counted twice.
+
+    **Leaving it out is fine.** The header is optional and has no effect on
+    answers, rate limits or billing. Requests without it are simply not
+    included in your distinct-user count.
+
+    ---
+
     ## Rate limits
 
     Default limit for every key: **60 requests per minute**, shared across
@@ -554,10 +643,9 @@ tags:
 
       **Failures.** A `failed` (or `expired`) job carries a
       machine-readable `error_code`; branch on it, not on the `error`
-      text: `corpus_unavailable` and `internal` are transient — submit
-      a new job with backoff; `generation_failed`, `empty_query`,
-      `invalid_payload` and `expired` mean the same request will fail
-      the same way.
+      text: `corpus_unavailable`, `internal` and `expired` are transient —
+      submit a new job with backoff; `generation_failed`, `empty_query`
+      and `invalid_payload` mean the same request will fail the same way.
 
       **Who can call it.** Server-to-server only, with your long-lived
       partner key — both operations refuse session tokens with
@@ -602,6 +690,8 @@ paths:
         When a 429 is returned, honour `Retry-After` before retrying.
       security:
         - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EndUserHeader'
       requestBody:
         required: true
         content:
@@ -866,6 +956,8 @@ paths:
         `Retry-After` before retrying.
       security:
         - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EndUserHeader'
       requestBody:
         required: true
         content:
@@ -1099,6 +1191,8 @@ paths:
         Never embed your long-lived key in a client.
       security:
         - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EndUserHeader'
       requestBody:
         required: true
         content:
@@ -1629,6 +1723,27 @@ components:
             `POST /v1/session-tokens` itself only ever accepts the
             long-lived key.
 
+  parameters:
+    EndUserHeader:
+      name: X-CXH-End-User
+      in: header
+      required: false
+      description: |
+        Optional. A salted hash of your own user id, computed on your side,
+        so distinct end users can be counted per month (see "Counting your
+        end users" above). 16 to 128 characters; letters, digits, `-` and
+        `_` only; sent once. Never an email address, phone number or raw
+        id. A value that is not this shape is refused with
+        `400 invalid_request`; a blank value is treated as not sent.
+        Honoured only with a long-lived key on this endpoint; ignored with
+        a session key. Omitting it changes nothing about the response.
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 128
+        pattern: '^[A-Za-z0-9_-]{16,128}$'
+      example: a3f1c2d4e5b6978812345678abcdef0123456789abcdef0123456789abcdef01
+
   schemas:
     ChatRequest:
       type: object
@@ -1645,7 +1760,11 @@ components:
           type: array
           description: |
             Conversation history as AI SDK v6 UIMessage objects. Only the last 10 messages
-            are used (matched to the internal pipeline's slice cap).
+            are used (matched to the internal pipeline's slice cap). The last message must
+            have role "user" and at most 8,000 characters; otherwise the request is a
+            400 invalid_request. Older messages are shortened or dropped, oldest first, to
+            keep the conversation within 32,000 characters. Characters are counted as
+            UTF-16 code units, so an emoji counts as 2.
           minItems: 1
           items:
             $ref: '#/components/schemas/UIMessage'
@@ -1679,12 +1798,15 @@ components:
         question:
           type: string
           minLength: 1
+          maxLength: 8000
           description: |
             A single question, plain string. The preferred shape for /v1/query
             callers — no message envelope needed. Internally wrapped into a
             single-element UIMessage before being passed to the same pipeline
             that /v1/chat uses, so behavior is identical to sending that text as
-            the sole message on /v1/chat.
+            the sole message on /v1/chat. maxLength is enforced in UTF-16 code
+            units (an emoji counts as 2), so text with many such characters is
+            refused below 8,000 characters as JSON Schema counts them.
         messages:
           type: array
           description: |
@@ -1692,8 +1814,8 @@ components:
             with callers already building /v1/chat request bodies who want to
             switch endpoints with a minimal diff. Unlike /v1/chat, this array
             MUST contain exactly one message with role "user" — /v1/query has
-            no multi-turn concept. Sending more than one message, or a message
-            with a different role, is a 400 invalid_request (use /v1/chat with
+            no multi-turn concept. Sending more than one message, a message
+            with a different role, or a message over 8,000 characters, is a 400 invalid_request (use /v1/chat with
             stream:false instead if you need conversation history).
           minItems: 1
           maxItems: 1
@@ -1739,7 +1861,6 @@ components:
           enum:
             - user
             - assistant
-            - system
           description: Message sender role.
         parts:
           type: array
