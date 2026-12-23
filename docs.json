@@ -28,6 +28,7 @@
           {
             "group": "Features",
             "pages": [
+              "chat-ui",
               "structured-answers",
               "async-jobs"
             ]

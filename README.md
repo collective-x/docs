@@ -61,6 +61,9 @@ Install our GitHub app from your [dashboard](https://dashboard.mintlify.com/sett
   `openapi/v1-chat.yaml`. Never edit it here — change it in cx-new (reviewed +
   redocly-linted there), then run `./scripts/sync-openapi.sh` and push.
 - The guide pages (`*.mdx`) are authored in this repo.
+  The code in `chat-ui.mdx` and the proxy in `authentication.mdx` are copied
+  from the spec's "Building a chat UI" section, which cx-new tests. After a sync
+  that changes that section, copy the code again.
 - Pushing to `main` auto-deploys **docs.collectivex.health** via Mintlify's
   GitHub app. If a push doesn't deploy within a few minutes, push an empty
   commit ("Trigger Mintlify deployment") — the webhook occasionally needs a
