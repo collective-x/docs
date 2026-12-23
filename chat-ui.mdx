@@ -1,0 +1,151 @@
+---
+title: "Build a chat UI"
+description: "A useChat component that shows answers, crisis resources and withheld answers correctly."
+---
+
+This component calls YOUR own server-side proxy, never `api.collectivex.health`
+directly. Set up the proxy first: see
+[Example proxy](/authentication#example-proxy).
+
+<Warning>
+Your chat must show crisis resources. A crisis reply has no answer text, so a
+component that renders only text shows a blank message to someone who may be in
+danger.
+</Warning>
+
+## The component
+
+```tsx
+'use client';
+import { useChat } from '@ai-sdk/react';
+import { DefaultChatTransport, type UIMessage } from 'ai';   // ai@6, @ai-sdk/react@3
+import { useState } from 'react';
+
+type CrisisResource = { region: string; name: string; description: string; phone?: string; hours?: string };
+type CxhMessage = UIMessage<unknown, {
+  crisis: { resources: CrisisResource[] };
+  deferral: { originalQuery: string };
+  sources: unknown[];
+}>;
+
+const has = (m: CxhMessage, type: 'data-crisis' | 'data-deferral') => m.parts.some((p) => p.type === type);
+const hasText = (m: CxhMessage) => m.parts.some((p) => p.type === 'text' && /[\p{L}\p{N}]/u.test(p.text));
+
+const hasReply = (m?: CxhMessage) =>
+  m?.role === 'assistant' && (has(m, 'data-crisis') || has(m, 'data-deferral') || hasText(m));
+
+// To show: when our safety checks stop an answer partway, the API tries again in the same
+// reply. Each attempt starts with its own `data-sources`, so only the parts from the last
+// one on count. If the second attempt is withheld too, a further assistant message can
+// follow. `useChat` starts it with a copy of the parts before it, so drop the copy as well.
+const visibleMessages = (messages: CxhMessage[]) =>
+  messages
+    .map((m, i) => {
+      const previous = messages[i - 1];
+      const copied = m.role === 'assistant' && previous?.role === 'assistant' ? previous.parts.length : 0;
+      const parts = m.parts.slice(copied);
+      return { ...m, parts: parts.slice(Math.max(0, parts.map((p) => p.type).lastIndexOf('data-sources'))) };
+    })
+    .filter((m, i) => m.role === 'user' || messages[i + 1]?.role !== 'assistant');
+
+// To send: a deferral can hold text that our safety checks withheld, and the API
+// refuses a message without parts, which a reply cut off as it started leaves behind.
+const historyMessages = (messages: CxhMessage[]) =>
+  visibleMessages(messages).filter((m) => m.role === 'user' || (hasText(m) && !has(m, 'data-deferral')));
+
+export function ResearchChat() {
+  const [input, setInput] = useState('');
+  const [incomplete, setIncomplete] = useState(false);
+  const { messages, setMessages, sendMessage, status, error } = useChat<CxhMessage>({
+    transport: new DefaultChatTransport<CxhMessage>({
+      api: '/api/proxy/chat',   // YOUR proxy — NOT api.collectivex.health
+      // Send only what the API accepts. By default useChat adds fields of its own.
+      prepareSendMessagesRequest: ({ messages }) => ({ body: { messages: historyMessages(messages) } }),
+    }),
+    // `error` misses a reply that was cut off or that holds nothing to show.
+    onFinish: ({ messages, finishReason }) =>
+      setIncomplete(
+        !finishReason ||
+          ['error', 'length', 'content-filter'].includes(finishReason) ||
+          !hasReply(visibleMessages(messages).at(-1)),
+      ),
+  });
+  const busy = status === 'submitted' || status === 'streaming';   // one question at a time
+
+  return (
+    <div>
+      {visibleMessages(messages).map((m) => <div key={m.id}><MessageBody message={m} /></div>)}
+      {(error || incomplete) && (
+        <p>Something went wrong. Please try again. In an emergency, contact your local emergency services.</p>
+      )}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!input.trim() || busy) return;
+          // Drop an unfinished answer, which would look finished without its warning. Keep support resources.
+          if (error || incomplete) {
+            setMessages(visibleMessages(messages).filter((m, i, shown) =>
+              m.role === 'user' || i < shown.length - 1 || has(m, 'data-crisis')));
+          }
+          setIncomplete(false);
+          sendMessage({ text: input });
+          setInput('');
+        }}
+      >
+        <input value={input} onChange={(e) => setInput(e.target.value)} disabled={busy} />
+        <button disabled={busy || !input.trim()}>Send</button>
+      </form>
+    </div>
+  );
+}
+```
+
+## Render each message
+
+Check for crisis and deferral parts before you render text. When a
+question triggers the safety classifier, the message holds a
+`data-crisis` part and no answer text. When the corpus lacks strong
+evidence, or our safety checks withheld the answer, it holds
+`data-deferral`, which doesn't say which of the two it was. A renderer
+that reads only `text` parts can show both as a blank message, which
+hides the support lines from someone who may be in danger. Text that came
+before a deferral may be the answer that was withheld, so don't show it:
+
+```tsx
+function MessageBody({ message }: { message: CxhMessage }) {
+  for (const part of message.parts) {
+    if (part.type !== 'data-crisis') continue;
+    return part.data.resources.map((r) => (
+      <div key={`${r.region}-${r.name}`}>
+        <strong>{r.name}{r.region !== 'global' && ` (${r.region})`}</strong>
+        {r.phone && <div>Call: {r.phone}</div>}
+        {r.hours && <div>{r.hours}</div>}
+        <div>{r.description}</div>
+      </div>
+    ));
+  }
+  if (message.parts.some((p) => p.type === 'data-deferral')) {
+    return <p>We could not answer this one. You could try another question.</p>;
+  }
+  return message.parts.map((p, i) => (p.type === 'text' ? <span key={i}>{p.text}</span> : null));
+}
+```
+
+Show every resource, in the order received, with its `region` unless that
+is `global`: a list can hold "Emergency services" for two countries.
+Write "Call", not "Call or text", before `phone`: `description` says how
+to text a service that takes texts. The snippet leaves out the sources
+behind the `[N]` markers in an answer: show those in the last
+`data-sources` part.
+
+## Read the stream without `useChat`
+
+Read the `text-delta` chunks and concatenate them. Handle these too:
+
+- `data-crisis`: show its resources. There is no answer text.
+- `data-deferral`: discard any text and sources that came before it. Our
+  safety checks may have withheld that answer.
+- A second `data-sources` or `start` in one reply: discard the text that came
+  before it. Our safety checks withdrew that draft.
+- No `finish`, or a `finishReason` of `length`, `content-filter` or `error`:
+  the reply is incomplete, so say so.
