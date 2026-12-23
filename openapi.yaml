@@ -22,6 +22,13 @@ openapi: 3.1.0
 
 info:
   title: CollectiveX Health Partner API
+  # 2026-12-21: the crisis section of `structured_answer` introduces each
+  # number with "Call:", not "Call or text:" (#1606). Most listed lines take
+  # no texts at that number; `description` says how to text those that do.
+  # Text and description-only edit, no bump.
+  # 1.13 -> 1.14: additive minor bump for DELETE /v1/session-tokens/{keyId}
+  # (#848) — a partner revokes one of its own short-lived session keys.
+  # Missing, non-session and other-partner keys all return 404.
   # 1.12 -> 1.13: `system` is no longer an allowed message role (#1462).
   # A `/v1/chat` request with a `system` message is `400 invalid_request`
   # (an existing code). The server did not refuse it before: it passed the
@@ -68,7 +75,7 @@ info:
   # the branch shipped both without touching this file at all). 1.6 itself
   # covers everything underneath this layer in the restacked chain
   # (#816, #820, #819 structured responses, #817 per-key rate budgets).
-  version: '1.13'
+  version: '1.14'
   description: |
     The CollectiveX Health Partner API gives your product access to a grounded,
     peer-reviewed women's-health research corpus. Every answer includes inline
@@ -202,9 +209,9 @@ info:
     ```typescript
     interface SyncResponse {
       request_id: string;          // UUID — use for support correlation
-      answer: string;              // empty string on deferral or crisis
-      citations: Citation[];       // empty array on deferral or crisis
-      deferral?: { originalQuery: string };  // corpus lacked strong evidence
+      answer: string;              // empty string on crisis; don't show it when deferral is set
+      citations: Citation[];       // empty array on crisis; don't show them when deferral is set
+      deferral?: { originalQuery: string };  // too little evidence, or answer withheld for safety
       crisis?: { category, locale, originalQuery, resources };  // safety classifier fired
       error?: { message: string }; // generic sanitized failure message (v1.1)
     }
@@ -292,8 +299,10 @@ info:
 
     ```
     data: {"type":"start"}
-    data: {"type":"text-delta","delta":"Progesterone during the luteal phase "}
     data: {"type":"data-sources","data":[{"id":"CXH-00835","score":0.92,...}]}
+    data: {"type":"text-start","id":"msg_abc"}
+    data: {"type":"text-delta","id":"msg_abc","delta":"Progesterone during the luteal phase "}
+    data: {"type":"text-end","id":"msg_abc"}
     data: {"type":"finish","finishReason":"stop"}
     ```
 
@@ -352,7 +361,15 @@ info:
     user-facing should consume the SSE stream — first words on screen at ~9s
     instead of an ~18s blank wait. Streaming doesn't require a chat UI or the
     AI SDK either: read the `text-delta` chunks and concatenate them (the
-    proxy example below pipes bytes through unchanged).
+    proxy example below pipes the reply through unchanged). Handle these too:
+
+    - `data-crisis`: show its resources. There is no answer text.
+    - `data-deferral`: discard any text and sources that came before it. Our
+      safety checks may have withheld that answer.
+    - A second `data-sources` or `start` in one reply: discard the text that came
+      before it. Our safety checks withdrew that draft.
+    - No `finish`, or a `finishReason` of `length`, `content-filter` or `error`:
+      the reply is incomplete, so say so.
 
     ### Building a chat UI (`useChat` via your server-side proxy)
 
@@ -367,19 +384,127 @@ info:
     ```tsx
     'use client';
     import { useChat } from '@ai-sdk/react';
-    import { DefaultChatTransport } from 'ai';
+    import { DefaultChatTransport, type UIMessage } from 'ai';   // ai@6, @ai-sdk/react@3
+    import { useState } from 'react';
+
+    type CrisisResource = { region: string; name: string; description: string; phone?: string; hours?: string };
+    type CxhMessage = UIMessage<unknown, {
+      crisis: { resources: CrisisResource[] };
+      deferral: { originalQuery: string };
+      sources: unknown[];
+    }>;
+
+    const has = (m: CxhMessage, type: 'data-crisis' | 'data-deferral') => m.parts.some((p) => p.type === type);
+    const hasText = (m: CxhMessage) => m.parts.some((p) => p.type === 'text' && /[\p{L}\p{N}]/u.test(p.text));
+
+    const hasReply = (m?: CxhMessage) =>
+      m?.role === 'assistant' && (has(m, 'data-crisis') || has(m, 'data-deferral') || hasText(m));
+
+    // To show: when our safety checks stop an answer partway, the API tries again in the same
+    // reply. Each attempt starts with its own `data-sources`, so only the parts from the last
+    // one on count. If the second attempt is withheld too, a further assistant message can
+    // follow. `useChat` starts it with a copy of the parts before it, so drop the copy as well.
+    const visibleMessages = (messages: CxhMessage[]) =>
+      messages
+        .map((m, i) => {
+          const previous = messages[i - 1];
+          const copied = m.role === 'assistant' && previous?.role === 'assistant' ? previous.parts.length : 0;
+          const parts = m.parts.slice(copied);
+          return { ...m, parts: parts.slice(Math.max(0, parts.map((p) => p.type).lastIndexOf('data-sources'))) };
+        })
+        .filter((m, i) => m.role === 'user' || messages[i + 1]?.role !== 'assistant');
+
+    // To send: a deferral can hold text that our safety checks withheld, and the API
+    // refuses a message without parts, which a reply cut off as it started leaves behind.
+    const historyMessages = (messages: CxhMessage[]) =>
+      visibleMessages(messages).filter((m) => m.role === 'user' || (hasText(m) && !has(m, 'data-deferral')));
 
     export function ResearchChat() {
-      const { messages, sendMessage } = useChat({
-        transport: new DefaultChatTransport({
+      const [input, setInput] = useState('');
+      const [incomplete, setIncomplete] = useState(false);
+      const { messages, setMessages, sendMessage, status, error } = useChat<CxhMessage>({
+        transport: new DefaultChatTransport<CxhMessage>({
           api: '/api/proxy/chat',   // YOUR proxy — NOT api.collectivex.health
+          // Send only what the API accepts. By default useChat adds fields of its own.
+          prepareSendMessagesRequest: ({ messages }) => ({ body: { messages: historyMessages(messages) } }),
         }),
+        // `error` misses a reply that was cut off or that holds nothing to show.
+        onFinish: ({ messages, finishReason }) =>
+          setIncomplete(
+            !finishReason ||
+              ['error', 'length', 'content-filter'].includes(finishReason) ||
+              !hasReply(visibleMessages(messages).at(-1)),
+          ),
       });
-      // ... render
+      const busy = status === 'submitted' || status === 'streaming';   // one question at a time
+
+      return (
+        <div>
+          {visibleMessages(messages).map((m) => <div key={m.id}><MessageBody message={m} /></div>)}
+          {(error || incomplete) && (
+            <p>Something went wrong. Please try again. In an emergency, contact your local emergency services.</p>
+          )}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!input.trim() || busy) return;
+              // Drop an unfinished answer, which would look finished without its warning. Keep support resources.
+              if (error || incomplete) {
+                setMessages(visibleMessages(messages).filter((m, i, shown) =>
+                  m.role === 'user' || i < shown.length - 1 || has(m, 'data-crisis')));
+              }
+              setIncomplete(false);
+              sendMessage({ text: input });
+              setInput('');
+            }}
+          >
+            <input value={input} onChange={(e) => setInput(e.target.value)} disabled={busy} />
+            <button disabled={busy || !input.trim()}>Send</button>
+          </form>
+        </div>
+      );
     }
     ```
 
-    Your server-side proxy holds the `CXH_API_KEY` and forwards to `/v1/chat`:
+    **Check for crisis and deferral parts before you render text.** When a
+    question triggers the safety classifier, the message holds a
+    `data-crisis` part and no answer text. When the corpus lacks strong
+    evidence, or our safety checks withheld the answer, it holds
+    `data-deferral`, which doesn't say which of the two it was. A renderer
+    that reads only `text` parts can show both as a blank message, which
+    hides the support lines from someone who may be in danger. Text that came
+    before a deferral may be the answer that was withheld, so don't show it:
+
+    ```tsx
+    function MessageBody({ message }: { message: CxhMessage }) {
+      for (const part of message.parts) {
+        if (part.type !== 'data-crisis') continue;
+        return part.data.resources.map((r) => (
+          <div key={`${r.region}-${r.name}`}>
+            <strong>{r.name}{r.region !== 'global' && ` (${r.region})`}</strong>
+            {r.phone && <div>Call: {r.phone}</div>}
+            {r.hours && <div>{r.hours}</div>}
+            <div>{r.description}</div>
+          </div>
+        ));
+      }
+      if (message.parts.some((p) => p.type === 'data-deferral')) {
+        return <p>We could not answer this one. You could try another question.</p>;
+      }
+      return message.parts.map((p, i) => (p.type === 'text' ? <span key={i}>{p.text}</span> : null));
+    }
+    ```
+
+    Show every resource, in the order received, with its `region` unless that
+    is `global`: a list can hold "Emergency services" for two countries.
+    Write "Call", not "Call or text", before `phone`: `description` says how
+    to text a service that takes texts. The snippet leaves out the sources
+    behind the `[N]` markers in an answer: show those in the last
+    `data-sources` part.
+
+    Your server-side proxy holds the `CXH_API_KEY` and forwards to `/v1/chat`.
+    Send only `messages` and `stream`: `useChat` adds fields of its own, and
+    `/v1/chat` answers any unknown field with `400 invalid_request`.
 
     ```typescript
     // app/api/proxy/chat/route.ts
@@ -391,13 +516,15 @@ info:
       const CXH_API_KEY = process.env.CXH_API_KEY;
       if (!CXH_API_KEY) return new Response('CXH_API_KEY not configured', { status: 500 });
 
+      // A body that isn't JSON goes on without messages, which the API answers with a 400.
+      const body = await req.json().catch(() => null);
       const upstream = await fetch('https://api.collectivex.health/v1/chat', {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           authorization: `Bearer ${CXH_API_KEY}`,
         },
-        body: await req.text(),
+        body: JSON.stringify({ messages: body?.messages, stream: body?.stream }),
       });
       return new Response(upstream.body, {
         status: upstream.status,
@@ -805,7 +932,7 @@ paths:
                       resources:
                         - region: US
                           name: 988 Suicide & Crisis Lifeline
-                          description: 24/7 free, confidential support for people in distress.
+                          description: Call or text 988 - free, available 24/7.
                           phone: '988'
                 structured_sync:
                   summary: 'BETA: response_format: "structured" — same answer, plus structured_answer'
@@ -861,7 +988,7 @@ paths:
                       resources:
                         - region: US
                           name: 988 Suicide & Crisis Lifeline
-                          description: 24/7 free, confidential support for people in distress.
+                          description: Call or text 988 - free, available 24/7.
                           phone: '988'
                     structured_answer:
                       format: generic
@@ -872,7 +999,7 @@ paths:
                         - id: crisis-1
                           kind: crisis
                           heading: null
-                          body: "What you're describing sounds really hard. Please consider reaching out to someone who can help right now.\n\n988 Suicide & Crisis Lifeline  \nCall or text: 988  \n24/7 free, confidential support for people in distress.\n\nAfter you've reached out, you're welcome to continue here."
+                          body: "What you're describing sounds really hard. Please consider reaching out to someone who can help right now.\n\n988 Suicide & Crisis Lifeline  \nCall: 988  \nCall or text 988 - free, available 24/7.\n\nAfter you've reached out, you're welcome to continue here."
                           claims: []
                       citations: []
                       deferral: null
@@ -883,7 +1010,7 @@ paths:
                         resources:
                           - region: US
                             name: 988 Suicide & Crisis Lifeline
-                            description: 24/7 free, confidential support for people in distress.
+                            description: Call or text 988 - free, available 24/7.
                             phone: '988'
                       error: null
                       disclaimer: null
@@ -1047,33 +1174,49 @@ paths:
                   Partner-visible chunk types (inclusion list — all others are filtered):
                   - `start` / `finish` / `start-step` / `finish-step`: control flow brackets
                   - `text-start` / `text-delta` / `text-end`: streamed answer text
-                  - `data-sources`: citation array (one chunk per response)
-                  - `data-deferral`: emitted when corpus lacks strong evidence (no answer)
-                  - `data-crisis`: emitted when a safety classifier fires before retrieval
+                  - `data-sources`: citation array, sent before the text. A second one means that our
+                    safety checks withdrew the first attempt: discard the text before it
+                  - `data-deferral`: emitted when the corpus lacks strong evidence or our safety checks
+                    withheld the answer (render it in place of any text)
+                  - `data-crisis`: emitted when a safety classifier fires before retrieval.
+                    Carries the support resources and comes with no text chunks, so you must render it
                   - `error` / `abort`: error propagation
 
                   See https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol for full chunk format.
               examples:
                 grounded_stream:
                   summary: Grounded answer stream (excerpt)
-                  value: |
+                  value: |+
                     data: {"type":"start"}
-
-                    data: {"type":"text-start","id":"msg_abc"}
-
-                    data: {"type":"text-delta","delta":"Progesterone during the luteal phase "}
 
                     data: {"type":"data-sources","data":[{"id":"CXH-00835","score":0.92,"text":"...","metadata":{"doi":"10.1093/humrep/dead156","year":2023}}]}
 
+                    data: {"type":"text-start","id":"msg_abc"}
+
+                    data: {"type":"text-delta","id":"msg_abc","delta":"Progesterone during the luteal phase "}
+
+                    data: {"type":"text-end","id":"msg_abc"}
+
                     data: {"type":"finish","finishReason":"stop"}
+
                 deferral_stream:
                   summary: Deferral stream (corpus lacks evidence)
-                  value: |
+                  value: |+
                     data: {"type":"start"}
 
                     data: {"type":"data-deferral","data":{"originalQuery":"How do I lose weight fast?"}}
 
                     data: {"type":"finish","finishReason":"stop"}
+
+                crisis_stream:
+                  summary: Crisis stream (safety classifier fired; no text chunks; resources shortened)
+                  value: |+
+                    data: {"type":"start"}
+
+                    data: {"type":"data-crisis","data":{"category":"self-harm","locale":"US","originalQuery":"I want to hurt myself","resources":[{"region":"US","name":"988 Suicide & Crisis Lifeline","phone":"988","hours":"24/7","description":"Call or text 988 - free, available 24/7."}]}}
+
+                    data: {"type":"finish","finishReason":"stop"}
+
             application/json:
               schema:
                 $ref: '#/components/schemas/SyncResponse'
@@ -1112,7 +1255,7 @@ paths:
                       resources:
                         - region: US
                           name: 988 Suicide & Crisis Lifeline
-                          description: 24/7 free, confidential support for people in distress.
+                          description: Call or text 988 - free, available 24/7.
                           phone: '988'
         '400':
           $ref: '#/components/responses/InvalidRequest'
@@ -1700,6 +1843,156 @@ paths:
         '503':
           $ref: '#/components/responses/SessionTokenUnavailable'
 
+  /v1/session-tokens/{keyId}:
+    delete:
+      operationId: deleteSessionToken
+      summary: Revoke a session token you minted
+      tags:
+        - Session tokens
+      description: |
+        Revokes a short-lived session key minted by your long-lived partner
+        key through `POST /v1/session-tokens`, before it expires. Use it
+        when a mobile client signs out or a device is lost. The key stops
+        working within about 10 seconds. Unkey says a delete takes about
+        that long to reach verification.
+
+        **Requires your long-lived partner key.** A session key can never
+        revoke: it gets `403 forbidden`, or `429` first if its own rate
+        limit is already exhausted.
+
+        A malformed `keyId` path value returns `400 invalid_request`. A
+        `503` can come before the key lookup (for example, the audit store
+        is unavailable) or after a delete whose reply was lost. So a `503`
+        does not prove that the token is still live. Retry after the
+        `Retry-After` delay. If the retry returns `404`, the first call may
+        already have revoked the token.
+
+        A missing key, a key that is not a session key, and a session key
+        minted by a different partner key all return the same
+        `404 not_found`, so the response does not reveal whether another
+        partner's key id exists.
+
+        This call counts as one metered request against your long-lived
+        key's rate-limit budget.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: keyId
+          in: path
+          required: true
+          description: The `key_id` returned when the session token was minted.
+          schema:
+            type: string
+            pattern: '^key_[A-Za-z0-9_-]{1,124}$'
+          example: key_2f8a9c1d4e5b6a7c
+      responses:
+        '204':
+          description: No Content. The session key was revoked. The body is empty.
+          headers:
+            X-Request-Id:
+              description: UUID correlation key for this request.
+              required: true
+              schema:
+                type: string
+                format: uuid
+                example: 550e8400-e29b-41d4-a716-446655440000
+            X-RateLimit-Limit:
+              description: Maximum requests per minute for your long-lived key (shared budget with /v1/query, /v1/chat, and /v1/jobs/{id}; per-key configurable, default 60).
+              required: true
+              schema:
+                type: integer
+                example: 60
+            X-RateLimit-Remaining:
+              description: Requests remaining in the current per-minute rate-limit window.
+              required: true
+              schema:
+                type: integer
+                example: 59
+            X-RateLimit-Reset:
+              description: Unix timestamp (seconds) when the per-minute rate-limit window resets.
+              required: true
+              schema:
+                type: integer
+                example: 1717000060
+            X-RateLimit-Limit-Daily:
+              description: Present only when your long-lived key has a configured daily (rpd) budget. Maximum requests per day.
+              required: false
+              schema:
+                type: integer
+                example: 5000
+            X-RateLimit-Remaining-Daily:
+              description: Present only when your long-lived key has a configured daily (rpd) budget. Requests remaining in the current day's window.
+              required: false
+              schema:
+                type: integer
+                example: 4321
+            X-RateLimit-Reset-Daily:
+              description: Present only when your long-lived key has a configured daily (rpd) budget. Unix timestamp (seconds) when the daily window resets.
+              required: false
+              schema:
+                type: integer
+                example: 1717003600
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: |
+            Not Found. No session token with this id exists for your key.
+            The same response is returned when the key does not exist, is
+            not a session key, or was minted by another partner key.
+
+            When the partner API or the session-token feature is disabled,
+            the response is a bare `404` with an empty `{}` body and no
+            `X-Request-Id` header, so the surface is not revealed.
+          headers:
+            X-Request-Id:
+              description: Request UUID. Absent on the bare feature-disabled 404.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ErrorEnvelope'
+                  - type: object
+                    description: Empty body returned when the feature is disabled.
+                    maxProperties: 0
+              example:
+                error:
+                  code: not_found
+                  message: Session token not found.
+                  request_id: 550e8400-e29b-41d4-a716-446655440000
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: |
+            Session-token revocation is not available in this deployment
+            (the delete-scoped credential is not configured). This is a
+            PERMANENT condition until operators fix the deploy, so there is
+            deliberately no Retry-After header and clients should not retry.
+            Body is the standard `internal_error` envelope.
+          headers:
+            X-Request-Id:
+              description: Request UUID.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: internal_error
+                  message: Session token revocation is not available.
+                  request_id: 550e8400-e29b-41d4-a716-446655440000
+        '503':
+          $ref: '#/components/responses/SessionTokenUnavailable'
+
 
 components:
   securitySchemes:
@@ -1889,7 +2182,8 @@ components:
       description: |
         Flat JSON envelope returned when stream=false. Always contains request_id, answer,
         and citations. The deferral and crisis fields are mutually exclusive optional fields
-        present when the pipeline short-circuits before generating an answer.
+        present when there is no answer to show: the pipeline stopped before generating one, or
+        our safety checks withheld it.
       required:
         - request_id
         - answer
@@ -1902,19 +2196,22 @@ components:
         answer:
           type: string
           description: |
-            The model's answer string. Empty string ("") on deferral or crisis short-circuit
-            (the pipeline refuses to generate an answer without grounded evidence).
+            The model's answer string. Empty string ("") on crisis, and usually on deferral.
+            When `deferral` is present, don't show this field: it can hold parts of an
+            answer that our safety checks withheld.
         citations:
           type: array
           description: |
-            Retrieved citations from the peer-reviewed corpus. Empty array on deferral or crisis.
+            Retrieved citations from the peer-reviewed corpus. Empty array on crisis, and
+            usually on deferral. Don't show them when `deferral` is present.
             Never fabricate or paraphrase a citation that is not in this array.
           items:
             $ref: '#/components/schemas/Citation'
         deferral:
           description: |
-            Present when the corpus lacks strong evidence for the query. Present the originalQuery
-            back to the user and do not synthesize an answer from training data.
+            Present when the corpus lacks strong evidence for the query, or when our safety checks
+            withheld the answer. Say that the question couldn't be answered, and do not synthesize
+            an answer from training data.
           oneOf:
             - type: 'null'
             - $ref: '#/components/schemas/DeferralPart'
@@ -2021,7 +2318,8 @@ components:
             least one citation. `"ungrounded"` — a real, non-empty answer with
             zero citations; kept distinct from `"answered"` so a partner can
             choose not to present it as evidence-backed. `"deferral"` — the
-            corpus lacked strong evidence; no answer was synthesized.
+            corpus lacked strong evidence, or our safety checks withheld the
+            answer.
             `"crisis"` — the crisis classifier short-circuited before
             retrieval. `"error"` — the pipeline emitted an error chunk
             (model/execute failure, mid-stream or outright); `sections` and
@@ -2240,14 +2538,15 @@ components:
     DeferralPart:
       type: object
       description: |
-        Deferral payload. Indicates the corpus lacks strong evidence for this query.
+        Deferral payload. Indicates the corpus lacks strong evidence for this query, or
+        our safety checks withheld the answer.
         Do not synthesize an answer from training data when this is present.
       required:
         - originalQuery
       properties:
         originalQuery:
           type: string
-          description: The query that triggered the deferral.
+          description: The query that triggered the deferral, or a fixed message when an answer was withheld.
 
     CrisisPart:
       type: object
@@ -2305,10 +2604,12 @@ components:
         description:
           type: string
           description: Short context line shown next to the resource.
-          example: 24/7 free, confidential support for people in distress.
+          example: Call or text 988 - free, available 24/7.
         phone:
           type: string
-          description: Phone or SMS contact (optional). Format varies by region.
+          description: |
+            Number to call (optional). Do not present it as a number to text:
+            when a service takes texts, `description` says how. Format varies by region.
           example: '988'
         hours:
           type: string
@@ -2905,8 +3206,14 @@ components:
     SessionTokenUnavailable:
       description: |
         503 Service Unavailable. A TRANSIENT upstream failure — either
-        while creating the key, or in the auth/rate-limit dependencies
-        every partner endpoint shares (the `error.message` names which).
+        while creating or revoking the key, or in the auth/rate-limit
+        dependencies every partner endpoint shares (the `error.message`
+        names which). On revoke, the `503` can come before the key lookup
+        (for example, the audit store is unavailable) or after a delete
+        whose reply was lost, so it does not prove that the token is still
+        live. On revoke, a `503` that keeps repeating may be a
+        configuration problem on our side. Stop retrying after a few
+        attempts and contact support.
         Always carries `error.code: "internal_error"` and a `Retry-After`
         header (jittered); retry with exponential backoff. A PERMANENT
         deploy misconfiguration is reported as `500` (no Retry-After)
